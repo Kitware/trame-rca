@@ -23,7 +23,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@kitware/vtk.js": "^36.14.0"
+    "@kitware/vtk.js": "^38.3.1"
   },
   "devDependencies": {
     "eslint": "^8.57.1",
