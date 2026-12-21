@@ -205,6 +205,13 @@ class RcaViewAdapter:
                 for key in ("x", "y"):
                     if key in pos:
                         pos[key] = int(pos[key] * scale_factor)
+
+        # Scale nested position dict (Tap / LongTap events)
+        position = event.get("position")
+        if isinstance(position, dict):
+            for key in ("x", "y"):
+                if key in position:
+                    position[key] = int(position[key] * scale_factor)
         return event
 
     def on_interaction(self, _, event):

@@ -148,6 +148,56 @@ def test_scale_event_translation(adapter: RcaViewAdapter):
     assert scaled["translation"] == [-21.0, 40.0]
 
 
+@pytest.mark.parametrize("event_type", ["Tap", "LongTap"])
+def test_scale_event_tap_position(adapter: RcaViewAdapter, event_type: str):
+    event = {
+        "type": event_type,
+        "position": {"x": 100, "y": 200},
+        "w": 1000,
+        "h": 800,
+    }
+
+    scaled = adapter._scale_event(copy.deepcopy(event))
+    scale_factor = adapter.scale_factor
+
+    assert scale_factor == 2
+    assert scaled["position"] == {
+        "x": event["position"]["x"] * scale_factor,
+        "y": event["position"]["y"] * scale_factor,
+    }
+    assert scaled["w"] == event["w"] * scale_factor
+    assert scaled["h"] == event["h"] * scale_factor
+
+
+def test_scale_event_tap_position_custom_scale(adapter: RcaViewAdapter):
+    adapter.scale = 0.5
+    event = {
+        "type": "Tap",
+        "position": {"x": 100, "y": 200},
+        "w": 1000,
+        "h": 800,
+    }
+
+    scaled = adapter._scale_event(copy.deepcopy(event))
+
+    assert adapter.scale_factor == 1
+    assert scaled == event
+
+
+def test_scale_event_tap_position_missing_coordinates(adapter: RcaViewAdapter):
+    event = {"type": "Tap", "position": {"x": 100}}
+    scaled = adapter._scale_event(copy.deepcopy(event))
+
+    assert scaled["position"] == {"x": 200}
+
+
+def test_scale_event_tap_position_not_mapping(adapter: RcaViewAdapter):
+    event = {"type": "Tap", "position": [100, 200]}
+    scaled = adapter._scale_event(copy.deepcopy(event))
+
+    assert scaled["position"] == [100, 200]
+
+
 def test_scale_event_max_pixel_count_capping(adapter: RcaViewAdapter):
     adapter.max_pixel_count = 800_000
 
