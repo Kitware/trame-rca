@@ -18,6 +18,7 @@ Renders run on trame's event loop.
 from __future__ import annotations
 import asyncio
 import logging
+import sys
 import time
 from typing import TYPE_CHECKING, Callable
 
@@ -96,13 +97,13 @@ class RcaSharedTextureRenderScheduler:
 
         # Interactor initialization can create the device and fix its feature set.
         if window.IsA("vtkWebGPURenderWindow"):
-            import sys
-
-            if sys.platform != "darwin":
-                raise NotImplementedError("WebGPU texture sharing requires macOS")
             from vtkmodules.vtkRenderingWebGPU import vtkWebGPUSharedTexture
 
-            vtkWebGPUSharedTexture.RequestFeatures(window.GetWGPUConfiguration())
+            configuration = window.GetWGPUConfiguration()
+            if sys.platform == "linux":
+                vtkWebGPUSharedTexture.RequestDmaBufFeatures(configuration)
+            else:
+                vtkWebGPUSharedTexture.RequestFeatures(configuration)
 
         self._rca.render_window.SetUseOffScreenBuffers(True)
         self._rca.render_window.SetDoubleBuffer(False)

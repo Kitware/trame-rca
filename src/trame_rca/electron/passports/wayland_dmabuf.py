@@ -2,6 +2,9 @@ import ctypes
 import logging
 import glob
 import os
+import select
+from contextlib import ExitStack
+from functools import cache
 
 from .base import TexturePassport
 from vtkmodules.vtkCommonCore import VTK_UNSIGNED_CHAR
@@ -192,20 +195,150 @@ def export_dmabuf(render_window, tex, height):
     return fourcc_strings, modifiers[0], planes
 
 
+@cache
+def _gbm() -> ctypes.CDLL:
+    """Load GBM for the WebGPU path without requiring it for OpenGL."""
+    lib = ctypes.CDLL("libgbm.so.1", use_errno=True)
+    u32 = ctypes.c_uint32
+    for name, result, args in (
+        ("gbm_create_device", vp, (ctypes.c_int,)),
+        ("gbm_device_destroy", None, (vp,)),
+        ("gbm_bo_create", vp, (vp, u32, u32, u32, u32)),
+        ("gbm_bo_destroy", None, (vp,)),
+        ("gbm_bo_get_modifier", ctypes.c_uint64, (vp,)),
+        ("gbm_bo_get_plane_count", ctypes.c_int, (vp,)),
+        ("gbm_bo_get_fd_for_plane", ctypes.c_int, (vp, ctypes.c_int)),
+        ("gbm_bo_get_stride_for_plane", u32, (vp, ctypes.c_int)),
+        ("gbm_bo_get_offset", u32, (vp, ctypes.c_int)),
+    ):
+        proc = getattr(lib, name)
+        proc.restype = result
+        proc.argtypes = args
+    return lib
+
+
+def _import_webgpu_dmabuf(render_window, width, height):
+    """Allocate an RGBA DMA-BUF on Electron's GPU and import it into Dawn.
+
+    Parameters
+    ----------
+    render_window : vtkWebGPURenderWindow
+        Initialized render window that will write the texture.
+    width, height : int
+        Buffer dimensions in pixels.
+
+    Returns
+    -------
+    tuple
+        Shared VTK texture, DRM format name, modifier, and owned plane descriptors.
+    """
+    from vtkmodules.vtkCommonCore import vtkTypeUInt64Array
+    from vtkmodules.vtkRenderingWebGPU import vtkWebGPUSharedTexture
+
+    if not vtkWebGPUSharedTexture.IsDmaBufSupported(render_window):
+        raise RuntimeError(
+            "WebGPU DMA-BUF sharing requires a Dawn Vulkan device with DMA-BUF "
+            "and sync-file support requested before initialization"
+        )
+    lib = _gbm()
+    fourcc = "AB24"
+    drm_format = int.from_bytes(fourcc.encode("ascii"), "little")
+    render_node = os.environ.get("RENDER_NODE") or default_render_node()[0]
+    # Prefer a scanout-capable layout that the Vulkan and compositor drivers can share.
+    gbm_use_scanout = (
+        1 << 0
+    )  # Buffer can be scanned out directly to a display controller (KMS).
+    gbm_use_rendering = 1 << 2  # Buffer can be used as a GPU render target.
+    drm_modifier_invalid = (1 << 56) - 1
+
+    with ExitStack() as allocation, ExitStack() as exported_fds:
+        render_fd = os.open(render_node, os.O_RDWR | os.O_CLOEXEC)
+        allocation.callback(os.close, render_fd)
+        device = lib.gbm_create_device(render_fd)
+        if not device:
+            raise RuntimeError(f"GBM could not open {render_node}")
+        allocation.callback(lib.gbm_device_destroy, device)
+        buffer = lib.gbm_bo_create(
+            device, width, height, drm_format, gbm_use_scanout | gbm_use_rendering
+        )
+        if not buffer:
+            raise RuntimeError(f"GBM could not allocate a {width}x{height} DMA-BUF")
+        allocation.callback(lib.gbm_bo_destroy, buffer)
+        modifier = lib.gbm_bo_get_modifier(buffer)
+        count = lib.gbm_bo_get_plane_count(buffer)
+        if modifier == drm_modifier_invalid or not 1 <= count <= 4:
+            raise RuntimeError("GBM did not provide an explicit DMA-BUF plane layout")
+
+        planes = []
+        vtk_planes = vtkTypeUInt64Array()
+        vtk_planes.SetNumberOfComponents(3)
+        for i in range(count):
+            fd = lib.gbm_bo_get_fd_for_plane(buffer, i)
+            if fd < 0:
+                raise RuntimeError(f"GBM could not export DMA-BUF plane {i}")
+            exported_fds.callback(os.close, fd)
+            offset = lib.gbm_bo_get_offset(buffer, i)
+            stride = lib.gbm_bo_get_stride_for_plane(buffer, i)
+            size = os.lseek(fd, 0, os.SEEK_END) - offset
+            planes.append({"fd": fd, "stride": stride, "offset": offset, "size": size})
+            vtk_planes.InsertNextTypedTuple((fd, offset, stride))
+        shared_texture = vtkWebGPUSharedTexture()
+        shared_texture.OpaqueOn()
+        if not shared_texture.ImportDmaBuf(
+            render_window, width, height, drm_format, modifier, vtk_planes
+        ):
+            raise RuntimeError(
+                f"WebGPU could not import the DMA-BUF from {render_node} "
+                f"with modifier 0x{modifier:016x}"
+            )
+        # The exported file descriptors keep the allocation alive after the GBM BO is destroyed.
+        exported_fds.pop_all()
+    return shared_texture, fourcc, modifier, planes
+
+
 class WaylandDMABUFTexturePassport(TexturePassport):
     """The texture VTK resolves into, exported as a dma-buf, at one size."""
 
     def __init__(self, render_window, width, height):
         super().__init__(render_window, width, height)
-        render_window.MakeCurrent()
-        self.vtk_texture = attach_texture(render_window, width, height)
-        self.fourcc, self.modifier, self.planes = export_dmabuf(
-            render_window, self.vtk_texture, height
-        )
+        self.shared_texture = None
+        if render_window.IsA("vtkWebGPURenderWindow"):
+            self.shared_texture, self.fourcc, self.modifier, self.planes = (
+                _import_webgpu_dmabuf(render_window, width, height)
+            )
+        else:
+            render_window.MakeCurrent()
+            self.vtk_texture = attach_texture(render_window, width, height)
+            self.fourcc, self.modifier, self.planes = export_dmabuf(
+                render_window, self.vtk_texture, height
+            )
         logger.info(
             f"exported {width}x{height} fourcc={self.fourcc} modifier=0x{self.modifier:016x} "
             f"planes={self.planes}"
         )
+
+    def attach(self):
+        if self.shared_texture is None:
+            super().attach()
+        elif not self.render_window.AttachSharedTexture(self.shared_texture):
+            raise RuntimeError("WebGPU could not attach the shared DMA-BUF texture")
+
+    async def flush_graphics_commands(self):
+        if self.shared_texture is None:
+            await super().flush_graphics_commands()
+            return
+        # The sync file covers Vulkan's external ownership handoff, not just the render commands.
+        sync_fd = self.shared_texture.TakeDmaBufSyncFD()
+        if sync_fd >= 0:
+            try:
+                poll = select.poll()
+                poll.register(sync_fd, select.POLLIN)
+                events = poll.poll(1000)
+                flags = events[0][1] if events else 0
+                if not flags & select.POLLIN or flags & select.POLLERR:
+                    raise RuntimeError("WebGPU DMA-BUF completion fence did not signal")
+            finally:
+                os.close(sync_fd)
 
     def to_json(self):
         return {
@@ -217,10 +350,14 @@ class WaylandDMABUFTexturePassport(TexturePassport):
             "pixelFormat": PIXEL_FORMATS[self.fourcc],
             "modifier": str(self.modifier),
             "planes": self.planes,
+            "flipY": self.shared_texture is None,
         }
 
     def release(self):
+        if self.shared_texture is not None:
+            self.shared_texture.ReleaseResources()
+        else:
+            self.render_window.MakeCurrent()
+            self.vtk_texture.ReleaseGraphicsResources(self.render_window)
         for p in self.planes:
             os.close(p["fd"])
-        self.render_window.MakeCurrent()
-        self.vtk_texture.ReleaseGraphicsResources(self.render_window)
