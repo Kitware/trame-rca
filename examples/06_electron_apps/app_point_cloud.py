@@ -43,7 +43,13 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
 from vtkmodules.vtkRenderingUI import vtkGenericRenderWindowInteractor  # noqa: E402
 
 # Required for vtk factory
-import vtkmodules.vtkRenderingOpenGL2  # noqa: E402, F401
+from vtkmodules.vtkCommonCore import vtkObjectFactory
+
+if "RenderingBackend=WebGPU" in vtkObjectFactory.GetPreferences():
+    import vtkmodules.vtkRenderingWebGPU  # noqa: F401
+else:
+    import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+
 
 WARMUP_FRAMES = 5  # frames skipped after a resize (topology + first upload)
 ROLLING_FRAMES = 30  # frames averaged in the live panel

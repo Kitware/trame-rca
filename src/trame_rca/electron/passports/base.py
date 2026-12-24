@@ -19,9 +19,9 @@ class TexturePassport:
         return {}
 
     def attach(self):
-        """Make this texture the one the render window resolves its next frames into.
+        """Select this texture as the render target for the next frame.
 
-        A passport attaches its texture when created: only needed when several take turns.
+        The scheduler calls this before every render, even with a single texture.
         """
         if self.vtk_texture is None:
             return

@@ -15,6 +15,7 @@ from trame.decorators import change
 from trame.ui.vuetify3 import SinglePageWithDrawerLayout
 from trame.widgets import html, rca, vuetify3 as v3
 
+from vtkmodules.vtkCommonCore import vtkObjectFactory  # noqa: E402
 from vtkmodules.vtkCommonDataModel import vtkPiecewiseFunction  # noqa: E402
 from vtkmodules.vtkFiltersSources import vtkPartitionedDataSetCollectionSource  # noqa: E402
 from vtkmodules.vtkImagingCore import vtkRTAnalyticSource  # noqa: E402
@@ -29,7 +30,19 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
     vtkVolumeProperty,
 )
 from vtkmodules.vtkRenderingUI import vtkGenericRenderWindowInteractor  # noqa: E402
-from vtkmodules.vtkRenderingVolumeOpenGL2 import vtkSmartVolumeMapper  # noqa: E402
+
+# Required for vtk factory
+if "RenderingBackend=WebGPU" in vtkObjectFactory.GetPreferences():
+    import vtkmodules.vtkRenderingWebGPU  # noqa: F401
+    from vtkmodules.vtkRenderingVolumeWebGPU import (
+        vtkWebGPUVolumeRayCastMapper as VolumeMapper,
+    )  # noqa: E402
+else:
+    import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+    from vtkmodules.vtkRenderingVolumeOpenGL2 import (
+        vtkSmartVolumeMapper as VolumeMapper,
+    )  # noqa: E402
+
 
 # Required for vtk factory
 import vtkmodules.vtkRenderingOpenGL2  # noqa: E402, F401
@@ -43,7 +56,7 @@ import vtkmodules.vtkRenderingOpenGL2  # noqa: E402, F401
 
 def create_vtk_pipeline():
     wavelet = vtkRTAnalyticSource()
-    volume_mapper = vtkSmartVolumeMapper()
+    volume_mapper = VolumeMapper()
     volume_mapper.SetInputConnection(wavelet.output_port)
     color_tf = vtkColorTransferFunction()
     color_tf.AddRGBPoint(0.0, 0.0, 0.0, 1.0)

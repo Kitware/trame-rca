@@ -94,7 +94,16 @@ class RcaSharedTextureRenderScheduler:
         self._tasks = []
         self._is_closing = False
 
-        # Render into the FBOs only: Frame() then stops after resolving into the DisplayFramebuffer.
+        # Interactor initialization can create the device and fix its feature set.
+        if window.IsA("vtkWebGPURenderWindow"):
+            import sys
+
+            if sys.platform != "darwin":
+                raise NotImplementedError("WebGPU texture sharing requires macOS")
+            from vtkmodules.vtkRenderingWebGPU import vtkWebGPUSharedTexture
+
+            vtkWebGPUSharedTexture.RequestFeatures(window.GetWGPUConfiguration())
+
         self._rca.render_window.SetUseOffScreenBuffers(True)
         self._rca.render_window.SetDoubleBuffer(False)
         self._rca.render_window.SetShowWindow(False)

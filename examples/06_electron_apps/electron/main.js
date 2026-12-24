@@ -1,6 +1,10 @@
 import { app, BrowserWindow } from 'electron/main';
 import { fileURLToPath } from 'node:url';
-import { launchTrame, webPreferences } from '@kitware/trame-rca-electron';
+const { launchTrame, webPreferences } = await import(
+  process.env.VTK_FACTORY_PREFER?.includes('RenderingBackend=WebGPU')
+    ? '../../../js-electron-lib/src/main/index.js'
+    : '@kitware/trame-rca-electron'
+);
 
 // Run ../app.py with the python of the active environment, unless PYTHON says otherwise.
 const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');

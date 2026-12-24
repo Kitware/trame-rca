@@ -27,6 +27,7 @@ class TextureHandle {
     this.surfaceRef = null;
     this.localHandle = null;
     try {
+      this.flipY = msg.flipY ?? true;
       this.info = protocol.textureInfo(msg, this._open(msg, log));
     } catch (err) {
       // Whatever was duplicated before the failure would never be released otherwise.
@@ -117,7 +118,7 @@ const launchTrame = (
     textures.clear();
   };
 
-  const forwardFrame = async (info, msg) => {
+  const forwardFrame = async ({ info, flipY }, msg) => {
     // Once per frame: a frame that failed to transfer may still be released late by the renderer.
     let done = false;
     const frameDone = () => {
@@ -141,6 +142,7 @@ const launchTrame = (
       await sharedTexture.sendSharedTexture(
         { frame: win.webContents.mainFrame, importedSharedTexture: imported },
         msg.view,
+        flipY,
       );
     } catch (err) {
       // sendSharedTexture uses a 1000ms timeout. If the ERP is still busy loading the page,
@@ -179,7 +181,7 @@ const launchTrame = (
       }
     } else if (msg.type === 'frame') {
       const texture = textures.get(msg.view)?.[msg.slot];
-      if (texture) forwardFrame(texture.info, msg);
+      if (texture) forwardFrame(texture, msg);
     }
   };
 

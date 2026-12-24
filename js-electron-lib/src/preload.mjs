@@ -9,7 +9,7 @@ const STATS_INTERVAL_MS = 1000;
 const views = new Map();
 
 // The main process sends the view's name along with every frame.
-sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, view) => {
+sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, view, flipY = true) => {
   const target = views.get(view);
   if (!target) {
     importedSharedTexture.release();
@@ -22,9 +22,8 @@ sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, view) =
     canvas.width = vf.displayWidth;
     canvas.height = vf.displayHeight;
   }
-  // The producers render with GL, whose first row is the bottom, into textures whose first
-  // row is the top: draw the frame upside down to undo that.
-  ctx.setTransform(1, 0, 0, -1, 0, canvas.height);
+  // OpenGL starts at the bottom row, WebGPU at the top.
+  if (flipY) ctx.setTransform(1, 0, 0, -1, 0, canvas.height);
   ctx.drawImage(vf, 0, 0, canvas.width, canvas.height);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   target.info = `${vf.codedWidth}x${vf.codedHeight} ${vf.format}`;

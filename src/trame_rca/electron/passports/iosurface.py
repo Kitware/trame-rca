@@ -3,7 +3,6 @@ import logging
 import os
 
 from .base import TexturePassport
-from vtkmodules.vtkRenderingOpenGL2 import vtkTextureObject
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +57,6 @@ GL_BGRA = 0x80E1
 GL_UNSIGNED_INT_8_8_8_8_REV = 0x8367
 GL_FRAMEBUFFER = 0x8D40
 
-# IOSurface pixel format 'BGRA' -> electron pixelFormat
-PIXEL_FORMAT_BGRA = 0x42475241
-
 
 def check(err, what):
     if err != 0:
@@ -71,19 +67,33 @@ def _iosurface_key(name):
     return vp.in_dll(iosurface, name)
 
 
-def _create_surface(width, height):
-    """A BGRA IOSurface that other processes can open with IOSurfaceLookup(id)."""
+def _create_surface(width, height, pixel_format):
+    """Create a global IOSurface for IOSurfaceLookup.
+
+    Parameters
+    ----------
+    width, height : int
+        Surface dimensions in pixels.
+    pixel_format : str
+        Electron pixel format, either rgba or bgra.
+
+    Returns
+    -------
+    int
+        Address of the retained IOSurface.
+    """
     props = cf.CFDictionaryCreateMutable(
         None,
         0,
         ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")),
         ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryValueCallBacks")),
     )
+    fourcc = int.from_bytes(pixel_format.upper().encode("ascii"), "big")
     for key, value in (
         ("kIOSurfaceWidth", width),
         ("kIOSurfaceHeight", height),
         ("kIOSurfaceBytesPerElement", 4),
-        ("kIOSurfacePixelFormat", PIXEL_FORMAT_BGRA),
+        ("kIOSurfacePixelFormat", fourcc),
     ):
         v = ctypes.c_int32(value)
         number = cf.CFNumberCreate(None, kCFNumberSInt32Type, ctypes.byref(v))
@@ -100,6 +110,8 @@ def _create_surface(width, height):
 
 def _attach_surface(render_window, surface, width, height):
     """Make the IOSurface the color attachment 0 of the window's DisplayFramebuffer."""
+    from vtkmodules.vtkRenderingOpenGL2 import vtkTextureObject
+
     render_window.MakeCurrent()
     ctx = cgl.CGLGetCurrentContext()
 
@@ -146,15 +158,48 @@ def _attach_surface(render_window, surface, width, height):
 class IOSurfaceTexturePassport(TexturePassport):
     def __init__(self, render_window, width, height):
         super().__init__(render_window, width, height)
-        self.surface = _create_surface(width, height)
-        self.vtk_texture, self.handle = _attach_surface(
-            render_window, self.surface, width, height
-        )
+        self.shared_texture = None
+        if render_window.IsA("vtkWebGPURenderWindow"):
+            from vtkmodules.vtkRenderingWebGPU import vtkWebGPUSharedTexture
+
+            if not vtkWebGPUSharedTexture.IsIOSurfaceSupported(render_window):
+                raise RuntimeError(
+                    "WebGPU IOSurface sharing requires Dawn Metal and "
+                    "RequestFeatures before the first render"
+                )
+            self.shared_texture = vtkWebGPUSharedTexture()
+            self.shared_texture.OpaqueOn()
+
+        self.pixel_format = "rgba" if self.shared_texture is not None else "bgra"
+        self.surface = _create_surface(width, height, self.pixel_format)
+        try:
+            if self.shared_texture is None:
+                self.vtk_texture, self.handle = _attach_surface(
+                    render_window, self.surface, width, height
+                )
+            else:
+                # VTK unwraps void* from a pointer string. A buffer passes its own address.
+                pointer = f"_{self.surface:016x}_p_void"
+                if not self.shared_texture.ImportIOSurface(render_window, pointer):
+                    raise RuntimeError("WebGPU failed to import the IOSurface")
+        except Exception:
+            cf.CFRelease(self.surface)
+            raise
         self.surface_id = iosurface.IOSurfaceGetID(self.surface)
         logger.info(
-            f"IOSurface id={self.surface_id} {width}x{height} BGRA "
+            f"IOSurface id={self.surface_id} {width}x{height} {self.pixel_format} "
             f"stride={iosurface.IOSurfaceGetBytesPerRow(self.surface)}"
         )
+
+    def attach(self):
+        """Make this texture the one the render window renders its next frame into."""
+        if self.shared_texture is not None:
+            if not self.render_window.AttachSharedTexture(self.shared_texture):
+                raise RuntimeError(
+                    "failed to attach the shared texture to the render window"
+                )
+            return
+        super().attach()
 
     def to_json(self):
         return {
@@ -162,15 +207,20 @@ class IOSurfaceTexturePassport(TexturePassport):
             "pid": os.getpid(),
             "width": self.width,
             "height": self.height,
-            "pixelFormat": "bgra",
+            "pixelFormat": self.pixel_format,
             "ioSurfaceId": self.surface_id,
+            "flipY": self.shared_texture is None,
         }
 
     def release(self):
-        self.render_window.MakeCurrent()
-        cgl.glDeleteTextures(1, ctypes.byref(self.handle))
+        if self.shared_texture is not None:
+            self.shared_texture.ReleaseResources()
+        else:
+            self.render_window.MakeCurrent()
+            cgl.glDeleteTextures(1, ctypes.byref(self.handle))
         cf.CFRelease(self.surface)
 
     async def flush_graphics_commands(self):
-        # no need to call superclass method since we already call glFinish.
-        cgl.glFinish()
+        # WebGPU's Frame() waits for completion when rendering into a shared texture.
+        if self.shared_texture is None:
+            cgl.glFinish()
