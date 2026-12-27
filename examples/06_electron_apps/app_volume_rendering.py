@@ -15,7 +15,7 @@ from trame.decorators import change
 from trame.ui.vuetify3 import SinglePageWithDrawerLayout
 from trame.widgets import html, rca, vuetify3 as v3
 
-from vtkmodules.vtkCommonCore import vtkObjectFactory  # noqa: E402
+from vtkmodules.vtkCommonCore import vtkObjectFactory, vtkVersion  # noqa: E402
 from vtkmodules.vtkCommonDataModel import vtkPiecewiseFunction  # noqa: E402
 from vtkmodules.vtkFiltersSources import vtkPartitionedDataSetCollectionSource  # noqa: E402
 from vtkmodules.vtkImagingCore import vtkRTAnalyticSource  # noqa: E402
@@ -95,7 +95,6 @@ def create_vtk_pipeline():
 
 
 PYTHON_PACKAGES = [
-    "vtk",
     "trame",
     "trame-client",
     "trame-server",
@@ -128,7 +127,8 @@ class ElectronApp(TrameApp):
             if key in electron_versions
         ]
         self.state.python_versions = [
-            {"name": "Python", "version": platform.python_version()}
+            {"name": "Python", "version": platform.python_version()},
+            {"name": "vtk", "version": vtkVersion.GetVTKVersion()},
         ] + [{"name": name, "version": version(name)} for name in PYTHON_PACKAGES]
         self.state.spinning = False
         # Frame stats from the canvas, once a second: only the footer needs them, not the server.
