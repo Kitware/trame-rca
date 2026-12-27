@@ -1,4 +1,6 @@
-"""Render into a D3D11 texture (WGL_NV_DX_interop2) and share it with Electron by NT handle (Windows).
+"""Share a D3D11 texture with Electron by NT handle (Windows).
+
+WebGPU imports the shared RGBA texture directly through Dawn D3D12.
 
 The vtkOpenGLRenderWindow resolves its RenderFramebuffer into the DisplayFramebuffer in Frame().
 We swap the DisplayFramebuffer's color attachment for a GL texture that aliases a D3D11 texture
@@ -111,6 +113,7 @@ class D3D11_TEXTURE2D_DESC(ctypes.Structure):
     ]
 
 
+DXGI_FORMAT_R8G8B8A8_UNORM = 28
 DXGI_FORMAT_B8G8R8A8_UNORM = 87
 D3D11_BIND_SHADER_RESOURCE = 0x8
 D3D11_BIND_RENDER_TARGET = 0x20
@@ -136,13 +139,13 @@ ID3D11Fence_SetEventOnCompletion = 9
 IDXGIResource1_CreateSharedHandle = 13
 
 
-def _create_texture(device, width, height, misc_flags=0):
+def _create_texture(device, width, height, dxgi_format, misc_flags=0):
     desc = D3D11_TEXTURE2D_DESC(
         Width=width,
         Height=height,
         MipLevels=1,
         ArraySize=1,
-        Format=DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format=dxgi_format,
         SampleCount=1,
         BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
         MiscFlags=misc_flags,
@@ -162,12 +165,13 @@ def _create_texture(device, width, height, misc_flags=0):
     return texture
 
 
-def _create_shared_texture(device, width, height):
-    """A BGRA texture with an NT handle that Chromium can open."""
+def _create_shared_texture(device, width, height, dxgi_format):
+    """A texture with an NT handle that Chromium can open."""
     texture = _create_texture(
         device,
         width,
         height,
+        dxgi_format,
         D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
     )
     resource = vp()
@@ -449,19 +453,62 @@ class NTHandleTexturePassport(TexturePassport):
     def __init__(self, render_window, width, height):
         super().__init__(render_window, width, height)
         self.d3d = init_device()
-        self.d3d.open_interop(render_window)
-        # NVIDIA's interop can't register textures created with SHARED_NTHANDLE (ERROR_OPEN_FAILED),
-        # so VTK renders into a private texture that gets copied into the shared one on the GPU.
-        self.d3d_render_texture = _create_texture(self.d3d.device, width, height)
+        self.shared_texture = None
+        if render_window.IsA("vtkWebGPURenderWindow"):
+            from vtkmodules.vtkRenderingWebGPU import vtkWebGPUSharedTexture
+
+            if not vtkWebGPUSharedTexture.IsDXGISharedHandleSupported(render_window):
+                raise RuntimeError(
+                    "WebGPU NT handle sharing requires Dawn D3D12 and "
+                    "RequestFeatures before the first render"
+                )
+            self.shared_texture = vtkWebGPUSharedTexture()
+            self.shared_texture.OpaqueOn()
+            self.pixel_format = "rgba"
+            dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM
+        else:
+            self.d3d.open_interop(render_window)
+            self.pixel_format = "bgra"
+            dxgi_format = DXGI_FORMAT_B8G8R8A8_UNORM
+
         self.d3d_shared_texture, self.nt_handle = _create_shared_texture(
-            self.d3d.device, width, height
+            self.d3d.device, width, height, dxgi_format
         )
-        self.vtk_texture, self.d3d_texture_gl_handle, self.objs = _attach_texture(
-            render_window, self.d3d, self.d3d_render_texture, width, height
-        )
+        self.d3d_render_texture = None
+        try:
+            if self.shared_texture is not None:
+                # VTK unwraps a void* from a pointer string, not a Python integer.
+                pointer = f"_{self.nt_handle:016x}_p_void"
+                if not self.shared_texture.ImportDXGISharedHandle(
+                    render_window, pointer
+                ):
+                    raise RuntimeError("WebGPU failed to import the DXGI shared handle")
+            else:
+                # NVIDIA's WGL interop can't register SHARED_NTHANDLE textures.
+                self.d3d_render_texture = _create_texture(
+                    self.d3d.device, width, height, dxgi_format
+                )
+                self.vtk_texture, self.d3d_texture_gl_handle, self.objs = (
+                    _attach_texture(
+                        render_window, self.d3d, self.d3d_render_texture, width, height
+                    )
+                )
+        except Exception:
+            if self.d3d_render_texture is not None:
+                com_release(self.d3d_render_texture)
+            kernel32.CloseHandle(self.nt_handle)
+            com_release(self.d3d_shared_texture)
+            raise
         logger.info(
-            f"D3D11 texture {width}x{height} BGRA NT handle=0x{self.nt_handle:x}"
+            f"D3D11 texture {width}x{height} {self.pixel_format} NT handle=0x{self.nt_handle:x}"
         )
+
+    def attach(self):
+        if self.shared_texture is not None:
+            if not self.render_window.AttachSharedTexture(self.shared_texture):
+                raise RuntimeError("failed to attach the DXGI shared texture")
+            return
+        super().attach()
 
     def to_json(self):
         return {
@@ -469,20 +516,27 @@ class NTHandleTexturePassport(TexturePassport):
             "pid": os.getpid(),
             "width": self.width,
             "height": self.height,
-            "pixelFormat": "bgra",
+            "pixelFormat": self.pixel_format,
+            "flipY": self.shared_texture is None,
             "ntHandle": self.nt_handle,
         }
 
     def release(self):
-        self.render_window.MakeCurrent()
-        self.d3d.interop.unlock(self.d3d.gl_device, 1, self.objs)
-        self.d3d.interop.unregister(self.d3d.gl_device, self.objs[0])
-        opengl32.glDeleteTextures(1, ctypes.byref(self.d3d_texture_gl_handle))
+        if self.shared_texture is not None:
+            self.shared_texture.ReleaseResources()
+        else:
+            self.render_window.MakeCurrent()
+            self.d3d.interop.unlock(self.d3d.gl_device, 1, self.objs)
+            self.d3d.interop.unregister(self.d3d.gl_device, self.objs[0])
+            opengl32.glDeleteTextures(1, ctypes.byref(self.d3d_texture_gl_handle))
+            com_release(self.d3d_render_texture)
         kernel32.CloseHandle(self.nt_handle)
         com_release(self.d3d_shared_texture)
-        com_release(self.d3d_render_texture)
 
     async def flush_graphics_commands(self):
+        if self.shared_texture is not None:
+            # WebGPU's Frame() waits for completion on the attached texture.
+            return
         # Unlocking hands the texture back to D3D11, ordered after VTK's GL commands.
         self.d3d.interop.unlock(self.d3d.gl_device, 1, self.objs)
         try:
